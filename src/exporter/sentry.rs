@@ -15,7 +15,7 @@ use crate::{Error, Failure, Level, Span, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SentryField {
     /// Indexed and searchable: for low-cardinality values (environment,
-    /// version, tenant). Values are cut to 200 bytes.
+    /// version, tenant). Values are cut to 200 characters.
     Tag,
     /// Not indexed; recommended for debugging data. The default.
     Context,
@@ -135,7 +135,7 @@ const HANDLED_HTTP_KEYS: [&str; 4] = ["http.url", "http.method", "http.query", "
 ///
 /// PHP: `Utopia\Span\Exporter\Sentry`. It sends with a PSR-18 client and
 /// waits for the reply; here the default [`HttpTransport`] sends in the
-/// background on the tokio runtime.
+/// background on the current runtime.
 ///
 /// ```
 /// use std::sync::{Arc, Mutex};
@@ -383,7 +383,9 @@ impl Sentry {
             match (self.classifier)(k) {
                 SentryField::Tag => {
                     let text = value.to_php_string();
-                    tags.set(key(k), Php::Str(text[..text.len().min(200)].into()));
+                    // `mb_substr($value, 0, 200, 'UTF-8')`: 200 characters.
+                    let cut = php_std::mb::mb_substr(&text, 0, Some(200)).unwrap_or_else(|_| text.to_vec());
+                    tags.set(key(k), Php::Str(cut.into()));
                 }
                 SentryField::Context => {
                     custom.set(key(k), value.to_php());
@@ -401,10 +403,10 @@ impl Sentry {
         let handled = get("span.handled").as_bool();
         let mut payload = vec![
             ("level", Php::from(SentryLevel::from_span(level).as_str())),
-            ("platform", Php::from("php")),
+            ("platform", Php::from("native")),
             (
                 "sdk",
-                object(vec![("name", Php::from("utopia-php/span")), ("version", Php::from(env!("CARGO_PKG_VERSION")))]),
+                object(vec![("name", Php::from("utopia-span")), ("version", Php::from(env!("CARGO_PKG_VERSION")))]),
             ),
             ("start_timestamp", Php::Float(started)),
             ("timestamp", Php::Float(finished)),
@@ -436,8 +438,21 @@ impl Sentry {
             }
         }
 
-        let encode = |v: &Php| json::encode(v, Flags::NONE, json::DEFAULT_DEPTH).ok();
-        let (header, item, payload) = (encode(&header)?, encode(&item)?, encode(&object(payload))?);
+        let encode = |v: &Php, flags: Flags| json::encode(v, flags, json::DEFAULT_DEPTH);
+        let encoded = (
+            encode(&header, Flags::INVALID_UTF8_SUBSTITUTE),
+            encode(&item, Flags::NONE),
+            encode(&object(payload), Flags::INVALID_UTF8_SUBSTITUTE),
+        );
+        let (Ok(header), Ok(item), Ok(payload)) = encoded else {
+            // `json_last_error_msg()` is the last encoding's: the payload's.
+            let message = match &encoded.2 {
+                Err(e) => e.message(),
+                Ok(_) => "No error",
+            };
+            eprintln!("Sentry exporter: failed to encode event - {message}");
+            return None;
+        };
         Some(format!("{header}\n{item}\n{payload}").into_bytes())
     }
 }
@@ -580,15 +595,15 @@ mod http {
     use http_body_util::{BodyExt, Full};
     use hyper_rustls::HttpsConnector;
     use hyper_util::client::legacy::Client;
-    use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper_util::client::legacy::connect::HttpConnector as Connector;
     use hyper_util::rt::TokioExecutor;
 
     use super::{Request, Transport};
 
-    type HyperClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+    type HyperClient = Client<HttpsConnector<Connector>, Full<Bytes>>;
 
     /// Sends envelopes over HTTP/1.1 (TLS with the WebPKI roots) in the
-    /// background: on the current tokio runtime, or on a thread of its own
+    /// background: on the current runtime, or on a thread of its own
     /// outside one. Failures are written to standard error. The whole
     /// exchange times out after one second, the connection after half a
     /// second.
@@ -610,7 +625,7 @@ mod http {
         fn client(&self) -> Option<HyperClient> {
             self.client
                 .get_or_init(|| {
-                    let mut http = HttpConnector::new();
+                    let mut http = Connector::new();
                     http.set_connect_timeout(Some(Duration::from_millis(500)));
                     http.enforce_http(false);
                     let https = hyper_rustls::HttpsConnectorBuilder::new()

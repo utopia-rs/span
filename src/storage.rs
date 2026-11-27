@@ -84,7 +84,7 @@ tokio::task_local! {
     static CURRENT: RefCell<Option<Span>>;
 }
 
-/// One current span per tokio task.
+/// One current span per task.
 ///
 /// A task gets its own slot by running inside [`Task::scope`]; outside a
 /// scope there is no current span and [`Storage::set`] does nothing.
